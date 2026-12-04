@@ -5,6 +5,9 @@ LDFLAGS = -lm
 
 SRC  = src
 TEST = tests
+TEST_TIMEOUT ?= 10s
+TEST_NAMES = test_atmosphere test_sensors test_airdata test_cadc test_logger
+TEST_BINS = $(addprefix $(TEST)/,$(TEST_NAMES))
 
 SRCS = $(SRC)/atmosphere.c \
        $(SRC)/sensors.c    \
@@ -19,75 +22,43 @@ cadc_f14: $(SRCS) main.c
 	@echo "Compilado: cadc_f14"
 
 # Target por defecto
-all: cadc_f14 test_atmosphere test_sensors test_airdata test_cadc test_logger
+all: cadc_f14 $(TEST_NAMES)
 	@echo ""
 	@echo "Proyecto completo compilado."
 
 run: cadc_f14
 	./cadc_f14 $(ARGS)
 
-test_atmosphere: $(SRC)/atmosphere.c $(TEST)/test_atmosphere.c
-	$(CC) $(CFLAGS_DBG) -I$(SRC) \
-	    $(SRC)/atmosphere.c \
-	    $(TEST)/test_atmosphere.c \
-	    -o $(TEST)/test_atmosphere $(LDFLAGS)
-	@echo "Compilado: test_atmosphere"
+compile_commands:
+	./tools/lsp/generate-compile-commands.sh
 
-test_sensors: $(SRC)/atmosphere.c $(SRC)/sensors.c $(TEST)/test_sensors.c
-	$(CC) $(CFLAGS_DBG) -I$(SRC) \
-	    $(SRC)/atmosphere.c \
-	    $(SRC)/sensors.c \
-	    $(TEST)/test_sensors.c \
-	    -o $(TEST)/test_sensors $(LDFLAGS)
-	@echo "Compilado: test_sensors"
+$(TEST_NAMES): %: $(TEST)/%
 
-test_airdata: $(SRCS) $(TEST)/test_airdata.c
-	$(CC) $(CFLAGS_DBG) -I$(SRC) \
-	    $(SRC)/atmosphere.c \
-	    $(SRC)/sensors.c \
-	    $(SRC)/airdata.c \
-	    $(TEST)/test_airdata.c \
-	    -o $(TEST)/test_airdata $(LDFLAGS)
-	@echo "Compilado: test_airdata"
+$(TEST)/test_atmosphere: $(SRC)/atmosphere.c $(SRC)/atmosphere.h
+$(TEST)/test_sensors: $(SRC)/atmosphere.c $(SRC)/sensors.c \
+                     $(SRC)/atmosphere.h $(SRC)/sensors.h
+$(TEST)/test_airdata: $(SRC)/atmosphere.c $(SRC)/sensors.c $(SRC)/airdata.c \
+                     $(SRC)/atmosphere.h $(SRC)/sensors.h $(SRC)/airdata.h
+$(TEST)/test_cadc $(TEST)/test_logger: $(SRCS) $(SRCS:.c=.h)
 
-test_cadc: $(SRCS) $(TEST)/test_cadc.c
-	$(CC) $(CFLAGS_DBG) -I$(SRC) \
-	    $(SRCS) \
-	    $(TEST)/test_cadc.c \
-	    -o $(TEST)/test_cadc $(LDFLAGS)
-	@echo "Compilado: test_cadc"
+$(TEST_BINS): %: %.c $(TEST)/test_framework.c $(TEST)/test_framework.h
+	$(CC) $(CFLAGS_DBG) -I$(SRC) $(filter %.c,$^) -o $@ $(LDFLAGS)
+	@echo "Compilado: $(@F)"
 
-test_logger: $(SRCS) $(TEST)/test_logger.c
-	$(CC) $(CFLAGS_DBG) -I$(SRC) \
-	    $(SRCS) \
-	    $(TEST)/test_logger.c \
-	    -o $(TEST)/test_logger $(LDFLAGS)
-	@echo "Compilado: test_logger"
+tests: $(TEST_BINS)
+	@for test in $(TEST_BINS); do \
+	    printf '\nEjecutando %s\n' "$$test"; \
+	    ASAN_OPTIONS="$${ASAN_OPTIONS:+$$ASAN_OPTIONS:}halt_on_error=1" \
+	    UBSAN_OPTIONS="$${UBSAN_OPTIONS:+$$UBSAN_OPTIONS:}halt_on_error=1" \
+	    timeout --kill-after=1s "$(TEST_TIMEOUT)" "./$$test" </dev/null || exit $$?; \
+	done
 
-tests: test_atmosphere test_sensors test_airdata test_cadc test_logger
-	@echo ""
-	@echo "Ejecutando test_atmosphere"
-	./$(TEST)/test_atmosphere
-	@echo ""
-	@echo "Ejecutando test_sensors"
-	./$(TEST)/test_sensors
-	@echo ""
-	@echo "Ejecutando test_airdata"
-	./$(TEST)/test_airdata
-	@echo ""
-	@echo "Ejecutando test_cadc"
-	./$(TEST)/test_cadc
-	@echo ""
-	@echo "Ejecutando test_logger"
-	./$(TEST)/test_logger
+clean-tests:
+	rm -f $(TEST_BINS)
 
-
-clean:
+clean: clean-tests
 	rm -f cadc_f14
-	rm -f $(TEST)/test_atmosphere $(TEST)/test_sensors \
-	      $(TEST)/test_airdata $(TEST)/test_cadc \
-	      $(TEST)/test_logger
 	rm -f output/*.csv
 	@echo "Limpieza completada"
 
-.PHONY: all run tests clean
+.PHONY: all run tests compile_commands clean clean-tests $(TEST_NAMES)

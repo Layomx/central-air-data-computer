@@ -1,243 +1,235 @@
-/*
-    test_logger.c — Pruebas del módulo logger (Módulo 5)
+#define _POSIX_C_SOURCE 200809L
 
-    TEST 1: Validación física
-    TEST 2: Detección de fallos de sensor
-    TEST 3: Logging a CSV 
-    TEST 4: Logging con sensores ruidosos
-    TEST 5: Resumen de vuelo completo
-*/
+#include "logger.h"
+#include "test_framework.h"
 
-#include <stdio.h>
-#include <math.h>
+#include <limits.h>
+#include <stdlib.h>
 #include <string.h>
-#include "../src/logger.h"
+#include <unistd.h>
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
+#define ARRAY_COUNT(array) (sizeof(array) / sizeof((array)[0]))
 
-// Construye un CADC artificial con los parámetros dados, para facilitar la creación de casos de prueba
-static void build_test_state(CadcState *state,
-                              double mach,
-                              double alt_m,
-                              double tas_kt,
-                              double cas_kt,
-                              double temp_K,
-                              double density_ratio,
-                              double q_Pa,
-                              int valid)
+static void test_validation(TestContext *ctx)
 {
-    memset(state, 0, sizeof(CadcState));
-    state->airdata.valid          = valid;
-    state->airdata.mach           = mach;
-    state->airdata.altitude_m     = alt_m;
-    state->airdata.altitude_ft    = alt_m * 3.28084;
-    state->airdata.tas_kt         = tas_kt;
-    state->airdata.cas_kt         = cas_kt;
-    state->airdata.eas_kt         = cas_kt * 0.9;  // EAS < CAS siempre
-    state->airdata.static_temp_K  = temp_K;
-    state->airdata.static_temp_C  = temp_K - 273.15;
-    state->airdata.density_ratio  = density_ratio;
-    state->airdata.dynamic_pressure_Pa = q_Pa;
-    state->wings.sweep_deg        = 20.0;
-    state->wings.mode_auto        = 1;
+    const struct {
+        const char *label;
+        double mach;
+        double altitude_m;
+        double tas_kt;
+        double cas_kt;
+        double temperature_K;
+        double density_ratio;
+        double pressure_Pa;
+        int valid;
+        ValidationResult result;
+        const char *detail;
+    } cases[] = {
+        {"cruise at Mach 0.85", 0.85, 9144, 500, 320, 229, 0.37, 17000, 1, VALIDATION_OK, NULL},
+        {"cruise at Mach 1.40", 1.40, 11887, 803, 465, 217, 0.25, 39000, 1, VALIDATION_OK, NULL},
+        {"ground at Mach 0", 0.0, 0, 0, 0, 288, 1.0, 0, 1, VALIDATION_OK, NULL},
+        {"Mach=-0.10", -0.10, 5000, 300, 200, 255, 0.60, 10000, 1, VALIDATION_INVALID,
+         "Mach negativo"},
+        {"CAS=500 kt exceeds TAS=400 kt", 0.85, 9144, 400, 500, 229, 0.37, 17000, 1,
+         VALIDATION_INVALID, "CAS > TAS"},
+        {"temperature=150 K", 1.00, 11000, 590, 390, 150, 0.36, 27000, 1, VALIDATION_WARN,
+         "Temperatura < 180K"},
+        {"pressure field=-100 Pa", 0.50, 5000, 320, 280, 255, 0.60, -100, 1,
+         VALIDATION_INVALID, "Presion dinamica negativa"},
+        {"airdata valid=0", 0.0, 0, 0, 0, 0, 0.0, 0, 0, VALIDATION_INVALID,
+         "airdata marcado como invalido por el CADC"}
+    };
+
+    for (size_t i = 0; i < ARRAY_COUNT(cases); i++) {
+        const CadcState state = {
+            .airdata = {
+                .mach = cases[i].mach,
+                .altitude_m = cases[i].altitude_m,
+                .tas_kt = cases[i].tas_kt,
+                .cas_kt = cases[i].cas_kt,
+                .eas_kt = cases[i].cas_kt * 0.9,
+                .static_temp_K = cases[i].temperature_K,
+                .density_ratio = cases[i].density_ratio,
+                .dynamic_pressure_Pa = cases[i].pressure_Pa,
+                .valid = cases[i].valid
+            }
+        };
+        ValidationReport report;
+        logger_validate(&state, &report);
+        TEST_CHECK_EQUAL_INT(ctx, "LOG-VAL-RESULT", report.result, cases[i].result, cases[i].label);
+
+        const char *actual = report.first_fault_desc;
+        const char *expected = cases[i].detail;
+        char label[224];
+        snprintf(label, sizeof(label), "%s: first diagnostic received \"%s\", expected \"%s\"",
+                 cases[i].label, actual ? actual : "(none)", expected ? expected : "(none)");
+        TEST_CHECK(ctx, "LOG-VAL-DIAGNOSTIC", actual == expected ||
+                   (actual && expected && strcmp(actual, expected) == 0), label);
+    }
+}
+
+static void test_pitot_fault_detection(TestContext *ctx)
+{
+    LoggerState logger;
+    int result = logger_init(&logger, NULL, LOG_WARN);
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-FAULT-INIT", result, 0, "initialize diagnostics without CSV");
+    if (result != 0) {
+        return;
+    }
+
+    SensorReading reading = {
+        .total_pressure_Pa = 45000.0,
+        .static_pressure_Pa = 30000.0,
+        .temperature_K = 229.0
+    };
+    for (int cycle = 1; cycle <= 5; cycle++) {
+        char label[64];
+        snprintf(label, sizeof(label), "healthy cycle %d, Pt=45000 Pa", cycle);
+        logger_update_fault_detection(&logger, &reading);
+        TEST_CHECK_EQUAL_INT(ctx, "LOG-FAULT-COUNT", logger.faults.pitot_fault_cycles, 0, label);
+        TEST_CHECK_EQUAL_INT(ctx, "LOG-FAULT-PITOT", logger.faults.pitot_failed, 0, label);
+        TEST_CHECK_EQUAL_INT(ctx, "LOG-FAULT-ANY", logger.faults.any_failed, 0, label);
+    }
+
+    reading.total_pressure_Pa = 0.0;
+    for (int cycle = 1; cycle <= 15; cycle++) {
+        char label[64];
+        snprintf(label, sizeof(label), "consecutive bad cycle %d, Pt=0 Pa", cycle);
+        logger_update_fault_detection(&logger, &reading);
+        int failed = cycle >= LOGGER_FAULT_THRESHOLD;
+        TEST_CHECK_EQUAL_INT(ctx, "LOG-FAULT-COUNT", logger.faults.pitot_fault_cycles, cycle, label);
+        TEST_CHECK_EQUAL_INT(ctx, "LOG-FAULT-PITOT", logger.faults.pitot_failed, failed, label);
+        TEST_CHECK_EQUAL_INT(ctx, "LOG-FAULT-ANY", logger.faults.any_failed, failed, label);
+        TEST_CHECK_EQUAL_INT(ctx, "LOG-FAULT-STATIC", logger.faults.static_failed, 0, label);
+        TEST_CHECK_EQUAL_INT(ctx, "LOG-FAULT-TEMP", logger.faults.temp_failed, 0, label);
+    }
+    logger_close(&logger);
+}
+
+static void check_csv(TestContext *ctx, const char *path, int expected_rows)
+{
+    static const char expected_header[] =
+        "time_s,mach,supersonic,altitude_ft,altitude_m,tas_kt,cas_kt,eas_kt,"
+        "vsi_ftmin,static_temp_K,static_temp_C,density_ratio,dynamic_pressure_Pa,"
+        "speed_of_sound_ms,sweep_deg,sweep_rate_dps,wing_auto,alert_any,alert_mach,"
+        "alert_cas,alert_alt,alert_sensor,alert_low_speed,pt_Pa,ps_Pa,sensor_temp_K,"
+        "airdata_valid,cycle\n";
+
+    FILE *csv = fopen(path, "r");
+    TEST_CHECK(ctx, "LOG-CSV-REOPEN", csv != NULL, path);
+    if (!csv) {
+        return;
+    }
+
+    char line[1024] = "";
+    int header_ok = fgets(line, sizeof(line), csv) && strcmp(line, expected_header) == 0;
+    TEST_CHECK(ctx, "LOG-CSV-HEADER", header_ok, path);
+    if (!header_ok) {
+        fprintf(stderr, "  CSV header received \"%s\"; expected \"%s\"\n", line, expected_header);
+    }
+
+    int rows = 0;
+    while (fgets(line, sizeof(line), csv)) {
+        /* Count nonempty records and reject an empty or truncated record. */
+        if (line[0] == '\n' || !strchr(line, '\n')) {
+            fprintf(stderr, "  incomplete or empty CSV record at data row %d\n", rows + 1);
+            TEST_CHECK(ctx, "LOG-CSV-RECORD", 0, path);
+            break;
+        }
+        rows++;
+    }
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-CSV-READ", ferror(csv), 0, path);
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-CSV-ROWS", rows, expected_rows, path);
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-CSV-READ-CLOSE", fclose(csv), 0, path);
+}
+
+static void test_csv_flight(TestContext *ctx, const char *path, const CadcConfig *config,
+                            int cycles, double step_s)
+{
+    CadcState state;
+    LoggerState logger;
+    cadc_state_init(&state);
+
+    int result = logger_init(&logger, path, LOG_ERROR);
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-CSV-INIT", result, 0, path);
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-CSV-OPEN", logger.csv_open, 1, path);
+    TEST_CHECK(ctx, "LOG-CSV-STREAM", logger.csv_file != NULL, path);
+    if (result != 0) {
+        return;
+    }
+
+    int invalid = 0;
+    int supersonic = 0;
+    int alerts = 0;
+    for (int cycle = 0; cycle < cycles; cycle++) {
+        cadc_update(config, cycle * step_s, &state);
+        logger_log_cycle(&logger, &state);
+        invalid += !state.airdata.valid;
+        supersonic += state.airdata.valid && state.airdata.supersonic;
+        alerts += state.alerts.any_alert != 0;
+    }
+
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-STATS-CYCLES", logger.total_cycles, cycles, path);
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-STATS-INVALID", logger.invalid_cycles, invalid, path);
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-STATS-SUPERSONIC", logger.supersonic_cycles, supersonic, path);
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-STATS-ALERTS", logger.alert_cycles, alerts, path);
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-CSV-COUNT", logger.csv_rows_written, cycles, path);
+
+    logger_close(&logger);
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-CSV-WRITE-CLOSE", logger.csv_open, 0, path);
+    TEST_CHECK(ctx, "LOG-CSV-STREAM-CLOSE", logger.csv_file == NULL, path);
+    check_csv(ctx, path, cycles);
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-CSV-REMOVE", remove(path), 0, path);
+}
+
+static void test_csv(TestContext *ctx)
+{
+    const char *tmpdir = getenv("TMPDIR");
+    if (!tmpdir || !*tmpdir) {
+        tmpdir = "/tmp";
+    }
+
+    char directory[PATH_MAX];
+    int length = snprintf(directory, sizeof(directory), "%s/cadc-logger.XXXXXX", tmpdir);
+    TEST_CHECK_RANGE(ctx, "LOG-CSV-DIR-PATH", length, 0, sizeof(directory) - 1, "temporary directory path length");
+    if (length < 0 || (size_t)length >= sizeof(directory)) {
+        return;
+    }
+
+    char *created = mkdtemp(directory);
+    TEST_CHECK(ctx, "LOG-CSV-DIR-CREATE", created != NULL, directory);
+    if (!created) {
+        return;
+    }
+
+    char path[sizeof(directory) + sizeof("/intercept.csv")];
+    CadcConfig config;
+    cadc_config_init(&config);
+    config.sensor_cfg.mode = SENSOR_MODE_PROFILE;
+
+    flight_profile_load_f14_cruise(&config.sensor_cfg.profile);
+    snprintf(path, sizeof(path), "%s/cruise.csv", directory);
+    test_csv_flight(ctx, path, &config, 1401, 1.0);
+
+    flight_profile_load_f14_intercept(&config.sensor_cfg.profile);
+    snprintf(path, sizeof(path), "%s/intercept.csv", directory);
+    test_csv_flight(ctx, path, &config, 5401, 0.2);
+
+    sensors_enable_noise(&config.sensor_cfg, 99);
+    snprintf(path, sizeof(path), "%s/noisy.csv", directory);
+    test_csv_flight(ctx, path, &config, 2161, 0.5);
+
+    TEST_CHECK_EQUAL_INT(ctx, "LOG-CSV-DIR-REMOVE", rmdir(directory), 0, directory);
 }
 
 int main(void)
 {
-#ifdef _WIN32
-    SetConsoleOutputCP(CP_UTF8);
-#endif
+    TestContext ctx;
+    test_context_init(&ctx);
 
-    printf("\n");
-    printf("CADC Logger Tests\n");
+    test_validation(&ctx);
+    test_pitot_fault_detection(&ctx);
+    test_csv(&ctx);
 
-    LoggerState   logger;
-    CadcState     state;
-    ValidationReport report;
-
-    // TEST 1: Validación física de parámetros
-    printf("TEST 1: Validación física de parámetros\n");
-
-    struct {
-        const char *label;
-        double mach;
-        double alt_m;
-        double tas_kt;
-        double cas_kt;
-        double temp_K;
-        double density_ratio;
-        double q_Pa;
-        int    valid;
-        ValidationResult expected;
-    } val_tests[] = {
-        // Datos buenos
-        {"Crucero M=0.85 30,000ft",
-          0.85, 9144, 500, 320, 229, 0.37, 17000, 1, VALIDATION_OK},
-        {"Supersónico M=1.4 39,000ft",
-          1.40, 11887, 803, 465, 217, 0.25, 39000, 1, VALIDATION_OK},
-        {"En tierra M=0.0",
-          0.00,    0,   0,   0, 288, 1.00,     0, 1, VALIDATION_OK},
-
-        // Datos irreales e imposibles
-        {"Mach negativo",
-         -0.10, 5000, 300, 200, 255, 0.60, 10000, 1, VALIDATION_INVALID},
-        {"CAS > TAS (imposible)",
-          0.85, 9144, 400, 500, 229, 0.37, 17000, 1, VALIDATION_INVALID},
-        {"Temperatura < 180K",
-          1.00, 11000, 590, 390, 150, 0.36, 27000, 1, VALIDATION_WARN},
-        {"Presión dinámica negativa",
-          0.50, 5000, 320, 280, 255, 0.60, -100, 1, VALIDATION_INVALID},
-        {"airdata marcado inválido",
-          0.00,    0,   0,   0,   0, 0.00,    0, 0, VALIDATION_INVALID},
-    };
-    int n_val = 8;
-
-    printf("%-35s %-12s %-12s %s\n",
-           "Condición", "Esperado", "Obtenido", "");
-    printf("%-35s %-12s %-12s %s\n",
-           "───────────────────────────────────",
-           "────────────", "────────────", "──");
-
-    const char *result_names[] = {"OK", "WARN", "INVALID"};
-
-    for (int i = 0; i < n_val; i++) {
-        build_test_state(&state,
-                         val_tests[i].mach,
-                         val_tests[i].alt_m,
-                         val_tests[i].tas_kt,
-                         val_tests[i].cas_kt,
-                         val_tests[i].temp_K,
-                         val_tests[i].density_ratio,
-                         val_tests[i].q_Pa,
-                         val_tests[i].valid);
-
-        logger_validate(&state, &report);
-
-        int pass = (report.result == val_tests[i].expected);
-        printf("%-35s %-12s %-12s %s\n",
-               val_tests[i].label,
-               result_names[val_tests[i].expected],
-               result_names[report.result],
-               pass ? "VALIDO" : "ERROR");
-
-        if (!pass) {
-            printf("  → fault_desc: %s\n",
-                   report.first_fault_desc ? report.first_fault_desc : "(null)");
-        }
-    }
-
-    // TEST 2: Detección de fallos de sensor
-    printf("TEST 2: Detección de fallos de sensor\n");
-
-    logger_init(&logger, NULL, LOG_WARN);
-
-    SensorReading reading;
-    memset(&reading, 0, sizeof(SensorReading));
-
-    printf("Simulando fallo progresivo del pitot (Pt -> 0 Pa):\n\n");
-    printf("%-8s %-12s %-8s %-12s\n",
-           "Ciclo", "Pt [Pa]", "Conteo", "Estado");
-    printf("%-8s %-12s %-8s %-12s\n",
-           "────────", "────────────", "────────", "────────────");
-
-    // Primeros 5 ciclos: sensor normal
-    reading.static_pressure_Pa = 30000.0;
-    reading.temperature_K      = 229.0;
-
-    for (int i = 0; i < 5; i++) {
-        reading.total_pressure_Pa = 45000.0; 
-        logger_update_fault_detection(&logger, &reading);
-        printf("%-8d %-12.0f %-8d %-12s\n",
-               i + 1,
-               reading.total_pressure_Pa,
-               logger.faults.pitot_fault_cycles,
-               logger.faults.pitot_failed ? "FALLO" : "OK");
-    }
-
-    // Ciclos 6-20: sensor empieza a fallar
-    for (int i = 5; i < 20; i++) {
-        reading.total_pressure_Pa = 0.0;  /* fallo — fuera de rango */
-        logger_update_fault_detection(&logger, &reading);
-        printf("%-8d %-12.0f %-8d %-12s\n",
-               i + 1,
-               reading.total_pressure_Pa,
-               logger.faults.pitot_fault_cycles,
-               logger.faults.pitot_failed ? "FALLO" : "OK");
-    }
-
-    printf("\nUmbral de declaración: %d ciclos\n", LOGGER_FAULT_THRESHOLD);
-    printf("Resultado: pitot_failed = %d  %s\n",
-           logger.faults.pitot_failed,
-           logger.faults.pitot_failed ? "Detectado correctamente)" : "ERROR");
-
-    printf("TEST 3: Logging de vuelo completo a CSV\n");
-
-    logger_init(&logger, "output/vuelo_crucero.csv", LOG_WARN);
-
-    CadcConfig cfg;
-    cadc_config_init(&cfg);
-    cadc_state_init(&state);
-    cfg.sensor_cfg.mode = SENSOR_MODE_PROFILE;
-    flight_profile_load_f14_cruise(&cfg.sensor_cfg.profile);
-    cfg.wing_auto = 1;
-
-    printf("Ejecutando vuelo completo (perfil crucero F-14)...\n");
-
-    for (double t = 0.0; t <= 1400.0; t += 1.0) {
-        cadc_update(&cfg, t, &state);
-        logger_log_cycle(&logger, &state);
-    }
-
-    printf("Ciclos procesados: %d\n", logger.total_cycles);
-    printf("Filas CSV escritas: %d\n", logger.csv_rows_written);
-    printf("Archivo: output/vuelo_crucero.csv\n");
-
-    logger_close(&logger);
-
-    printf("TEST 4: Vuelo con sensores ruidosos\n");
-
-    logger_init(&logger, "output/vuelo_ruidoso.csv", LOG_ERROR);
-
-    cadc_config_init(&cfg);
-    cadc_state_init(&state);
-
-    cfg.sensor_cfg.mode = SENSOR_MODE_PROFILE;
-    flight_profile_load_f14_intercept(&cfg.sensor_cfg.profile);
-    sensors_enable_noise(&cfg.sensor_cfg, 99);
-    cfg.wing_auto = 1;
-
-    printf("Perfil de intercepción con ruido (σ_P=15Pa, σ_T=0.5K)...\n");
-    printf("Solo se muestran mensajes de nivel ERROR:\n\n");
-
-    for (double t = 0.0; t <= 1080.0; t += 0.5) {
-        cadc_update(&cfg, t, &state);
-        logger_log_cycle(&logger, &state);
-    }
-
-    printf("\n");
-    logger_print_fault_report(&logger);
-    logger_close(&logger);
-
-    printf("TEST 5: Resumen estadístico — perfil de intercepción\n");
-
-    logger_init(&logger, "output/vuelo_intercepcion.csv", LOG_WARN);
-
-    cadc_config_init(&cfg);
-    cadc_state_init(&state);
-    cfg.sensor_cfg.mode = SENSOR_MODE_PROFILE;
-    flight_profile_load_f14_intercept(&cfg.sensor_cfg.profile);
-    cfg.wing_auto = 1;
-
-    for (double t = 0.0; t <= 1080.0; t += 0.2) {
-        cadc_update(&cfg, t, &state);
-        logger_log_cycle(&logger, &state);
-    }
-
-    logger_close(&logger);
-
-    printf("\nPruebas completadas correctamente.\n\n");
-
-    return 0;
+    return test_summary(&ctx);
 }
