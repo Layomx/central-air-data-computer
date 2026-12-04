@@ -1,236 +1,195 @@
-/*
-    Este programa es para probar el modelo realizado para el calculo del airdata del CADC del F-14
+/* Automated verification of the air-data calculations and sensor integration. */
 
-    TEST 1: Verificacion de inversion de Mach
-    TEST 2: Verificacion de inversion barometrica
-    TEST 3: Verificacion de TAS, CAS, EAS en condiciones conocidas
-    TEST 4: Ciclo del CADC completo
-    TEST 5: Manejo de lecturas invalidas
-*/
+#include "airdata.h"
+#include "test_framework.h"
 
 #include <stdio.h>
-#include <math.h>
-#include "../src/airdata.h"
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
+#define ARRAY_COUNT(array) (sizeof(array) / sizeof((array)[0]))
 
-// Tolerancia para comparaciones de punto flotante
-#define TOL_MACH   0.001
-#define TOL_ALT_M  50.0    
-#define TOL_KT     2.0      
+/* Mach inversion stops at a pressure-ratio residual of 1e-6. Around and
+ * above Mach 1 the ratio increases by more than 2 per unit Mach. */
+static const double mach_tolerance = 1e-6;
 
+/* These cases compare altitude at metre resolution across the two ISA layers. */
+static const double altitude_tolerance_m = 0.5;
 
-
-// check() disponible para tests futuros de valores exactos*/
-static void __attribute__((unused)) check(const char *label, double calc, double ref, double tol)
+static void test_mach_inversion(TestContext *ctx)
 {
-    double err = fabs(calc - ref);
-    printf("  %-30s calc = %-10.4f  ref = %-10.4f  err = %-8.4f  %s\n", label, calc, ref, err, (err <= tol) ? "VALIDO" : "ERROR");
+    const double static_pressure = 101325.0;
+    const double machs[] = {0.0, 0.3, 0.5, 0.8, 0.9, 1.0, 1.2, 1.5, 2.0, 2.34};
+
+    for (size_t i = 0; i < ARRAY_COUNT(machs); i++) {
+        double total_pressure = sensors_calc_total_pressure(static_pressure, machs[i]);
+        char label[96];
+        snprintf(label, sizeof(label), "sensor-to-airdata round trip at Mach %.2f", machs[i]);
+        TEST_CHECK_NEAR(ctx, "AIR-RT-MACH", airdata_calc_mach(total_pressure, static_pressure),
+                        machs[i], mach_tolerance, label);
+    }
+
+    /* Ideal-gas isentropic ratios and normal-shock/isentropic ratios,
+     * evaluated independently of the simulator and rounded to 10 decimals. */
+    const struct {
+        double mach;
+        double ratio;
+    } references[] = {
+        {0.30, 1.0644302862}, {0.80, 1.5243400096}, {1.00, 1.8929291587},
+        {1.50, 3.4132747634}, {2.00, 5.6404408128}, {2.34, 7.5318520813}
+    };
+
+    for (size_t i = 0; i < ARRAY_COUNT(references); i++) {
+        char label[96];
+        snprintf(label, sizeof(label), "Mach inversion at independent Pt/Ps %.10f",
+                 references[i].ratio);
+        TEST_CHECK_NEAR(ctx, "AIR-REF-MACH",
+                        airdata_calc_mach(static_pressure * references[i].ratio, static_pressure),
+                        references[i].mach, mach_tolerance, label);
+    }
 }
 
-int main(void)
+static void test_altitude_inversion(TestContext *ctx)
 {
-#ifdef _WIN32
-    SetConsoleOutputCP(CP_UTF8);
-#endif
-
-    printf("\n");
-    printf("CADC F-14 — Pruebas del modelo de Airdata\n");
-
-    printf("PRUEBA 1: Inversión de Mach\n");
-
-    printf("%-8s %-12s %-12s %-10s\n",
-           "M_true", "Pt/Ps calc", "M_recovered", "Error");
-    printf("%-8s %-12s %-12s %-10s\n",
-           "────────", "────────────", "────────────", "──────────");
-
-    double test_machs[] = {0.0, 0.3, 0.5, 0.8, 0.9, 1.0, 1.2, 1.5, 2.0, 2.34};
-    int n_machs = 10;
-    double Ps_sea = 101325.0; 
-
-    for (int i = 0; i < n_machs; i++) {
-        double M_true = test_machs[i];
-        double Pt = sensors_calc_total_pressure(Ps_sea, M_true);
-        double M_rec = airdata_calc_mach(Pt, Ps_sea);
-        double ratio = Pt / Ps_sea;
-        char regime = (M_true < 1.0) ? 'S' : 'T';
-
-        printf("[%c] M=%-5.2f  Pt/Ps=%-10.4f  M_rec=%-8.4f  err=%+.6f\n", regime, M_true, ratio, M_rec, M_rec - M_true);
+    const double altitudes[] = {0, 500, 2000, 5000, 9144, 11000, 12000, 15000, 18288};
+    for (size_t i = 0; i < ARRAY_COUNT(altitudes); i++) {
+        char label[96];
+        snprintf(label, sizeof(label), "atmosphere-to-airdata round trip at %.0f m", altitudes[i]);
+        TEST_CHECK_NEAR(ctx, "AIR-RT-ALT",
+                        airdata_calc_altitude(atmosphere_pressure(altitudes[i])),
+                        altitudes[i], altitude_tolerance_m, label);
     }
 
-    printf("\nNota: un error < 1e-4 es excelente. Bisección converge en ~20 iter.\n");
-
-    printf("PRUEBA 2: Altitud barométrica (inversión ISA)\n");
-
-    printf("%-12s %-12s %-12s %-10s\n",
-           "h_true [m]", "Ps [Pa]", "h_calc [m]", "Err [m]");
-    printf("%-12s %-12s %-12s %-10s\n",
-           "────────────", "────────────", "────────────", "──────────");
-
-    double test_alts[] = {0, 500, 2000, 5000, 9144, 11000, 12000, 15000, 18288};
-    int n_alts = 9;
-
-    for (int i = 0; i < n_alts; i++) {
-        double h_true = test_alts[i];
-        double Ps = atmosphere_pressure(h_true);
-        double h_calc = airdata_calc_altitude(Ps);
-        double err = fabs(h_calc - h_true);
-        char *layer = (h_true <= 11000.0) ? "TROPOSFERA" : "ESTRATOSFERA";
-
-        printf("[%s] h=%-8.0f  Ps=%-12.2f  h_calc=%-10.1f  err=%.2f m\n", layer, h_true, Ps, h_calc, err);
-    }
-
-
-    printf("PRUEBA 3: TAS / CAS / EAS en condiciones del F-14\n");
-
-    struct {
-        double h_ft;
-        double mach;
-        const char *label;
-    } cases[] = {
-        { 0.0, 0.30, "Nivel mar  M=0.30"},
-        { 10000.0, 0.60, "10,000ft   M=0.60"},
-        { 30000.0, 0.85, "30,000ft   M=0.85 (crucero)"},
-        { 40000.0, 1.40, "40,000ft   M=1.40 (supersónico)"},
-        { 60000.0, 2.00, "60,000ft   M=2.00 (alta velocidad)"},
+    /* U.S. Standard Atmosphere hydrostatic pressures at geopotential heights. */
+    const struct {
+        double altitude_m;
+        double pressure_Pa;
+    } references[] = {
+        {0, 101325.0}, {5000, 54019.8882}, {11000, 22632.0401},
+        {15000, 12044.5528}, {20000, 5474.8774}
     };
-    int n_cases = 5;
 
-    printf("%-28s %8s %8s %8s %8s %8s\n",
-           "Condición", "Mach", "TAS[kt]", "CAS[kt]", "EAS[kt]", "Alt[ft]");
-    printf("%-28s %8s %8s %8s %8s %8s\n",
-           "────────────────────────────",
-           "────────", "────────", "────────", "────────", "────────");
-
-    for (int i = 0; i < n_cases; i++) {
-        double h_m  = cases[i].h_ft * 0.3048;
-        double Ps = atmosphere_pressure(h_m);
-        double T = atmosphere_temperature(h_m);
-        double Pt = sensors_calc_total_pressure(Ps, cases[i].mach);
-        double rho = Ps / (AIR_GAS_CONSTANT_R * T);
-
-        double tas = airdata_calc_tas(cases[i].mach, T);
-        double cas = airdata_calc_cas(Pt, Ps);
-        double eas = airdata_calc_eas(tas, rho);
-
-        printf("%-28s %8.3f %8.1f %8.1f %8.1f %8.0f\n",
-               cases[i].label,
-               cases[i].mach,
-               tas / 0.514444,
-               cas / 0.514444,
-               eas / 0.514444,
-               cases[i].h_ft);
+    for (size_t i = 0; i < ARRAY_COUNT(references); i++) {
+        char label[96];
+        snprintf(label, sizeof(label), "altitude inversion at independent Ps %.4f Pa",
+                 references[i].pressure_Pa);
+        TEST_CHECK_NEAR(ctx, "AIR-REF-ALT", airdata_calc_altitude(references[i].pressure_Pa),
+                        references[i].altitude_m, altitude_tolerance_m, label);
     }
+}
 
-    printf("\nObservacion: A nivel del mar TAS, CAS, EAS suelen tener valores similares. A gran altitud divergen.\n");
-    printf("EAS siempre < TAS en altitud. CAS > EAS para M > 1 en altura.\n");
+static void test_airspeed_references(TestContext *ctx)
+{
+    /* Pressures and SI speeds from the reference equations, using ISA
+     * density and sound speed. All reference CAS values are subsonic at
+     * sea level, including the two cases with supersonic local Mach. */
+    const struct {
+        const char *label;
+        double mach;
+        double ps_Pa;
+        double pt_Pa;
+        double temperature_K;
+        double tas_ms;
+        double cas_ms;
+        double eas_ms;
+    } cases[] = {
+        {"sea level, Mach 0.30", 0.30, 101325.0,   107853.3987, 288.150, 102.08820, 102.08820, 102.08820},
+        {"10000 ft, Mach 0.60",  0.60,  69681.6416, 88879.1970, 268.338, 197.03224, 171.53952, 169.31928},
+        {"30000 ft, Mach 0.85",  0.85,  30089.5625, 48258.2049, 228.714, 257.69754, 167.14426, 157.62418},
+        {"40000 ft, Mach 1.40",  1.40,  18753.9029, 57185.0653, 216.650, 413.09729, 236.04349, 204.96034},
+        {"60000 ft, Mach 2.00",  2.00,   7171.6277, 40451.1414, 216.650, 590.13899, 221.22803, 181.06514}
+    };
 
-    printf("PRUEBA 4: Ciclo CADC completo\n");
+    /* Centimetre-per-second resolution allows for the legacy gas constant. */
+    const double speed_tolerance_ms = 0.01;
+    for (size_t i = 0; i < ARRAY_COUNT(cases); i++) {
+        double density = cases[i].ps_Pa / (287.05287 * cases[i].temperature_K);
+        double tas = airdata_calc_tas(cases[i].mach, cases[i].temperature_K);
+        TEST_CHECK_NEAR(ctx, "AIR-REF-TAS", tas, cases[i].tas_ms,
+                        speed_tolerance_ms, cases[i].label);
+        TEST_CHECK_NEAR(ctx, "AIR-REF-CAS", airdata_calc_cas(cases[i].pt_Pa, cases[i].ps_Pa),
+                        cases[i].cas_ms, speed_tolerance_ms, cases[i].label);
+        TEST_CHECK_NEAR(ctx, "AIR-REF-EAS", airdata_calc_eas(cases[i].tas_ms, density),
+                        cases[i].eas_ms, speed_tolerance_ms, cases[i].label);
+    }
+}
 
-    SensorConfig  config;
+static void test_flight_profiles(TestContext *ctx)
+{
+    SensorConfig config;
     SensorReading reading;
-    AirDataState  state;
-    AirDataState  prev_state;
+    AirDataState state;
+    double previous_altitude = 0.0;
+    double previous_true_altitude = 0.0;
 
     sensors_config_init(&config);
     config.mode = SENSOR_MODE_PROFILE;
     flight_profile_load_f14_cruise(&config.profile);
 
-    printf("Log de vuelo:\n");
-    printf("%-7s  %-6s  %-8s  %-8s  %-8s  %-10s\n",
-           "t[s]", "Mach", "Alt[ft]", "TAS[kt]", "CAS[kt]", "VSI[ft/m]");
-    printf("%-7s  %-6s  %-8s  %-8s  %-8s  %-10s\n",
-           "───────", "──────", "────────", "────────", "────────", "──────────");
+    for (int time_s = 0; time_s <= 1400; time_s += 50) {
+        char label[96];
+        snprintf(label, sizeof(label), "noiseless cruise at t=%d s", time_s);
 
-    double dt = 50.0;
-    double prev_alt = 0.0;
-    int first = 1;
-
-    for (double t = 0.0; t <= 1400.0; t += dt) {
-        sensors_read(&config, t, &reading);
-
-        double dt_used = first ? 0.0 : dt;
-        airdata_compute(&reading, prev_alt, dt_used, &state);
-
-        airdata_print_compact(t, &state);
-
-        prev_alt = state.altitude_m;
-        first    = 0;
-        (void)prev_state;
+        sensors_read(&config, time_s, &reading);
+        airdata_compute(&reading, previous_altitude, time_s == 0 ? 0.0 : 50.0, &state);
+        TEST_CHECK_EQUAL_INT(ctx, "AIR-CRUISE-VALID", state.valid, 1, label);
+        TEST_CHECK_NEAR(ctx, "AIR-CRUISE-MACH", state.mach, reading.true_mach,
+                        mach_tolerance, label);
+        TEST_CHECK_NEAR(ctx, "AIR-CRUISE-ALT", state.altitude_m, reading.true_altitude_m,
+                        altitude_tolerance_m, label);
+        /* Two altitude samples can each differ by half a metre over 50 s. */
+        double expected_vsi = (reading.true_altitude_m - previous_true_altitude) / 50.0;
+        TEST_CHECK_NEAR(ctx, "AIR-CRUISE-VSI", state.vsi_ms, expected_vsi, 0.02, label);
+        previous_altitude = state.altitude_m;
+        previous_true_altitude = reading.true_altitude_m;
     }
 
-    printf("PRUEBA 4b: Panel completo en crucero supersónico (t = 800s)\n");
-    sensors_read(&config, 800.0, &reading);
-    airdata_compute(&reading, 0.0, 0.0, &state);
-    airdata_print(&state);
-
-    printf("PRUEBA 5: Robustez ante lecturas inválidas\n");
-
-    SensorReading bad_reading;
-    bad_reading.total_pressure_Pa = 30000.0;
-    bad_reading.static_pressure_Pa = 35000.0;
-    bad_reading.temperature_K = 220.0;
-
-    airdata_compute(&bad_reading, 0.0, 0.0, &state);
-    printf("Lectura inválida (Pt < Ps): valid=%d  (esperado: 0)\n", state.valid);
-    printf("%s\n", (state.valid == 0) ? "CORRECTO: CADC rechaza lectura" : "ERROR");
-
-    // Temperatura inválida
-    bad_reading.total_pressure_Pa = 40000.0;
-    bad_reading.static_pressure_Pa = 30000.0;
-    bad_reading.temperature_K = -10.0;
-
-    airdata_compute(&bad_reading, 0.0, 0.0, &state);
-    printf("Lectura inválida (T < 0):   valid=%d  (esperado: 0)\n", state.valid);
-    printf("%s\n", (state.valid == 0) ? "CORRECTO: CADC rechaza lectura" : "ERROR");
-
-    printf("TEST 6: Invariantes físicos\n");
-
-    sensors_config_init(&config);
-    config.mode = SENSOR_MODE_PROFILE;
     flight_profile_load_f14_intercept(&config.profile);
+    for (int time_s = 0; time_s <= 1080; time_s += 10) {
+        char label[96];
+        snprintf(label, sizeof(label), "noiseless intercept at t=%d s", time_s);
 
-    int eas_le_tas_violations = 0;
-    int total_checks = 0;
-
-    for (double t = 0.0; t <= 1080.0; t += 10.0) {
-        sensors_read(&config, t, &reading);
+        sensors_read(&config, time_s, &reading);
         airdata_compute(&reading, 0.0, 0.0, &state);
-
-        if (!state.valid) continue;
-        total_checks++;
-
-        if (state.eas_ms > state.tas_ms + 0.01) {
-            eas_le_tas_violations++;
-            printf("  VIOLACIÓN en t=%.0f: EAS=%.1f > TAS=%.1f\n",
-                   t, state.eas_ms, state.tas_ms);
+        TEST_CHECK_EQUAL_INT(ctx, "AIR-INT-VALID", state.valid, 1, label);
+        if (!state.valid) {
+            continue;
         }
+        TEST_CHECK_RANGE(ctx, "AIR-INV-EAS", state.eas_ms, 0.0, state.tas_ms, label);
+        TEST_CHECK_NEAR(ctx, "AIR-INV-TAS", state.tas_ms, state.mach * state.speed_of_sound_ms,
+                        1e-9, label);
     }
+}
 
-    printf("Invariante EAS <= TAS: %d checks, %d violaciones  %s\n",
-           total_checks, eas_le_tas_violations,
-           (eas_le_tas_violations == 0) ? "Correcto" : "Invalido");
+static void test_invalid_readings(TestContext *ctx)
+{
+    const struct {
+        const char *label;
+        SensorReading reading;
+    } cases[] = {
+        {"Pt=30000 Pa below Ps=35000 Pa",
+         {.total_pressure_Pa = 30000.0, .static_pressure_Pa = 35000.0, .temperature_K = 220.0}},
+        {"Ps=0 Pa", {.total_pressure_Pa = 40000.0, .static_pressure_Pa = 0.0, .temperature_K = 220.0}},
+        {"Ps=-1 Pa", {.total_pressure_Pa = 40000.0, .static_pressure_Pa = -1.0, .temperature_K = 220.0}},
+        {"T=0 K", {.total_pressure_Pa = 40000.0, .static_pressure_Pa = 30000.0, .temperature_K = 0.0}},
+        {"T=-10 K", {.total_pressure_Pa = 40000.0, .static_pressure_Pa = 30000.0, .temperature_K = -10.0}}
+    };
 
-    int tas_consistency_violations = 0;
-    for (double t = 0.0; t <= 1080.0; t += 10.0) {
-        sensors_read(&config, t, &reading);
-        airdata_compute(&reading, 0.0, 0.0, &state);
-        if (!state.valid) continue;
-
-        double tas_expected = state.mach * state.speed_of_sound_ms;
-        double err = fabs(state.tas_ms - tas_expected);
-        if (err > 0.1) {  
-            tas_consistency_violations++;
-        }
+    for (size_t i = 0; i < ARRAY_COUNT(cases); i++) {
+        AirDataState state = {.valid = 1};
+        airdata_compute(&cases[i].reading, 0.0, 0.0, &state);
+        TEST_CHECK_EQUAL_INT(ctx, "AIR-REJECT", state.valid, 0, cases[i].label);
     }
+}
 
-    printf("Invariante TAS = M*a:   %d checks, %d violaciones  %s\n",
-           total_checks, tas_consistency_violations,
-           (tas_consistency_violations == 0) ? "Correcto" : "Invalido");
+int main(void)
+{
+    TestContext ctx;
+    test_context_init(&ctx);
 
-    printf("\nPruba completada correctamente.\n\n");
+    test_mach_inversion(&ctx);
+    test_altitude_inversion(&ctx);
+    test_airspeed_references(&ctx);
+    test_flight_profiles(&ctx);
+    test_invalid_readings(&ctx);
 
-    return 0;
+    return test_summary(&ctx);
 }

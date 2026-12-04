@@ -1,228 +1,186 @@
-/*
-    Pruebas integradoras del CADC, ya se podran dar cuenta que este es mi debug
+/* Integration checks for the CADC state exposed to its consumers. */
 
-    TEST 1: Verificacion de las alas de geometria variable
-    TEST 2: Verificacion del fix de CAS en todo el rango de vuelo
-    TEST 3: Simulacion de vuelo completa con un perfil de crucero
-    TEST 4: Simulacion de intercepcion para revisar alas y alertas
-    TEST 5: Panel de instrumentos en momentos clave del vuelo
-*/
+#include "cadc.h"
+#include "test_framework.h"
 
 #include <stdio.h>
-#include <math.h>
-#include "../src/cadc.h"
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
+#define ARRAY_COUNT(array) (sizeof(array) / sizeof((array)[0]))
+
+static void test_wing_schedule(TestContext *ctx)
+{
+    /* Simulator schedule from docs/physics.md. The interpolation from
+     * (1.00, 50 deg) to (2.34, 68 deg) gives the last interior references. */
+    const struct {
+        double mach;
+        double sweep_deg;
+    } cases[] = {
+        {0.00, 20.0}, {0.20, 20.0}, {0.40, 20.0}, {0.60, 27.5},
+        {0.80, 35.0}, {0.90, 42.5}, {1.00, 50.0}, {1.50, 56.71641791},
+        {2.00, 63.43283582}, {2.34, 68.0}
+    };
+
+    for (size_t i = 0; i < ARRAY_COUNT(cases); i++) {
+        char label[64];
+        snprintf(label, sizeof(label), "scheduled sweep at Mach %.2f", cases[i].mach);
+        TEST_CHECK_NEAR(ctx, "CADC-WING-SCHEDULE", cadc_calc_wing_sweep(cases[i].mach),
+                        cases[i].sweep_deg, 1e-8, label);
+    }
+}
+
+static void test_constant_conditions(TestContext *ctx)
+{
+    const struct {
+        const char *label;
+        double altitude_m;
+        double mach;
+    } cases[] = {
+        {"sea level, Mach 0.30", 0.0, 0.30},
+        {"10000 ft, Mach 0.60", 3048.0, 0.60},
+        {"30000 ft, Mach 0.85", 9144.0, 0.85},
+        {"12000 m supersonic cruise, Mach 1.40", 12000.0, 1.40},
+        {"50000 ft, Mach 2.00", 15240.0, 2.00},
+        {"150 m approach, Mach 0.28", 150.0, 0.28}
+    };
+
+    for (size_t i = 0; i < ARRAY_COUNT(cases); i++) {
+        CadcConfig config;
+        CadcState state;
+        const char *label = cases[i].label;
+
+        cadc_config_init(&config);
+        cadc_state_init(&state);
+        sensors_set_constant(&config.sensor_cfg, cases[i].altitude_m, cases[i].mach);
+        cadc_update(&config, 800.0, &state);
+
+        TEST_CHECK_EQUAL_INT(ctx, "CADC-CONST-VALID", state.airdata.valid, 1, label);
+        TEST_CHECK_NEAR(ctx, "CADC-CONST-MACH", state.airdata.mach, cases[i].mach, 1e-6, label);
+        TEST_CHECK_NEAR(ctx, "CADC-CONST-ALT", state.airdata.altitude_m,
+                        cases[i].altitude_m, 0.5, label);
+        TEST_CHECK_EQUAL_INT(ctx, "CADC-CONST-SUPERSONIC", state.airdata.supersonic,
+                             cases[i].mach > 1.0, label);
+        TEST_CHECK_EQUAL_INT(ctx, "CADC-CONST-CYCLE", state.cycle_count, 1, label);
+        TEST_CHECK_NEAR(ctx, "CADC-CONST-DT", state.dt_s, 0.0, 0.0, label);
+        TEST_CHECK_NEAR(ctx, "CADC-CONST-VSI", state.airdata.vsi_ms, 0.0, 0.0, label);
+        TEST_CHECK_EQUAL_INT(ctx, "CADC-CONST-ALERT", state.alerts.any_alert, 0, label);
+
+        /* The original CAS regression returned zero. The remaining bounds
+         * check the expected ordering for these particular ISA cases. */
+        TEST_CHECK_RANGE(ctx, "CADC-CONST-CAS", state.airdata.cas_kt, 1.0, state.airdata.tas_kt, label);
+        if (cases[i].altitude_m == 0.0) {
+            /* Sea-level reference constants are rounded in the simulator. */
+            TEST_CHECK_NEAR(ctx, "CADC-SEA-CAS", state.airdata.cas_kt, state.airdata.tas_kt, 0.01, label);
+            TEST_CHECK_NEAR(ctx, "CADC-SEA-EAS", state.airdata.eas_kt, state.airdata.tas_kt, 0.01, label);
+        } else {
+            TEST_CHECK_RANGE(ctx, "CADC-CONST-EAS", state.airdata.eas_kt, 0.0, state.airdata.cas_kt, label);
+        }
+    }
+}
+
+typedef struct {
+    int time_s;
+    double altitude_m;
+    double mach;
+} ProfilePoint;
+
+static void check_profile(TestContext *ctx, const CadcConfig *config, const char *name,
+                          int step_s, const ProfilePoint *points, size_t count)
+{
+    CadcState state;
+    cadc_state_init(&state);
+    size_t next_point = 0;
+
+    for (int time_s = 0; time_s <= points[count - 1].time_s; time_s += step_s) {
+        char label[96];
+        snprintf(label, sizeof(label), "noiseless %s at t=%d s", name, time_s);
+        double previous_sweep = state.wings.sweep_deg;
+        double previous_altitude = state.airdata.altitude_m;
+
+        cadc_update(config, time_s, &state);
+        TEST_CHECK_EQUAL_INT(ctx, "CADC-PROFILE-VALID", state.airdata.valid, 1, label);
+        TEST_CHECK_EQUAL_INT(ctx, "CADC-PROFILE-CYCLE", state.cycle_count, time_s / step_s + 1, label);
+        TEST_CHECK_NEAR(ctx, "CADC-PROFILE-TIME", state.time_s, time_s, 0.0, label);
+        TEST_CHECK_NEAR(ctx, "CADC-PROFILE-DT", state.dt_s, time_s == 0 ? 0.0 : step_s, 0.0, label);
+
+        if (state.airdata.valid) {
+            TEST_CHECK_RANGE(ctx, "CADC-PROFILE-CAS", state.airdata.cas_kt, 0.0, state.airdata.tas_kt, label);
+            TEST_CHECK_RANGE(ctx, "CADC-PROFILE-SWEEP", state.wings.sweep_deg, 20.0, 68.0, label);
+            TEST_CHECK_NEAR(ctx, "CADC-PROFILE-AUTO", state.wings.sweep_deg,
+                            cadc_calc_wing_sweep(state.airdata.mach), 1e-9, label);
+            TEST_CHECK_NEAR(ctx, "CADC-PROFILE-SWEEP-RATE", state.wings.sweep_rate_dps,
+                            (state.wings.sweep_deg - previous_sweep) / step_s, 1e-9, label);
+            TEST_CHECK_NEAR(ctx, "CADC-PROFILE-VSI", state.airdata.vsi_ms,
+                            (state.airdata.altitude_m - previous_altitude) / step_s, 1e-9, label);
+        }
+
+        if (next_point < count && time_s == points[next_point].time_s) {
+            TEST_CHECK_NEAR(ctx, "CADC-PROFILE-MACH", state.airdata.mach, points[next_point].mach, 1e-6, label);
+            TEST_CHECK_NEAR(ctx, "CADC-PROFILE-ALT", state.airdata.altitude_m,
+                            points[next_point].altitude_m, 0.5, label);
+            next_point++;
+        }
+    }
+
+    TEST_CHECK_EQUAL_UINT(ctx, "CADC-PROFILE-CHECKPOINTS", (unsigned int)next_point,
+                          (unsigned int)count, name);
+}
+
+static void test_flight_profiles(TestContext *ctx)
+{
+    const ProfilePoint cruise[] = {
+        {0, 0.0, 0.0}, {500, 9500.0, 0.85}, {800, 12000.0, 1.40}, {1400, 0.0, 0.20}
+    };
+    const ProfilePoint intercept[] = {
+        {0, 0.0, 0.0}, {90, 4000.0, 0.70}, {180, 9000.0, 1.00},
+        {350, 15000.0, 2.10}, {500, 16000.0, 2.34}, {650, 14000.0, 1.80},
+        {800, 8000.0, 0.90}, {1000, 1000.0, 0.35}, {1080, 0.0, 0.20}
+    };
+    CadcConfig config;
+
+    cadc_config_init(&config);
+    config.sensor_cfg.mode = SENSOR_MODE_PROFILE;
+    flight_profile_load_f14_cruise(&config.sensor_cfg.profile);
+    check_profile(ctx, &config, "cruise", 50, cruise, ARRAY_COUNT(cruise));
+
+    flight_profile_load_f14_intercept(&config.sensor_cfg.profile);
+    check_profile(ctx, &config, "intercept", 5, intercept, ARRAY_COUNT(intercept));
+}
+
+static void test_alerts_and_auto_sweep(TestContext *ctx)
+{
+    CadcConfig config;
+    CadcState state;
+    cadc_config_init(&config);
+    cadc_state_init(&state);
+
+    /* Exercise the overspeed threshold with margin from Mach inversion error. */
+    sensors_set_constant(&config.sensor_cfg, 16000.0, 2.4);
+    cadc_update(&config, 0.0, &state);
+    TEST_CHECK_EQUAL_INT(ctx, "CADC-ALERT-MACH", state.alerts.overspeed_mach, 1, "Mach 2.4 at 16000 m");
+    TEST_CHECK_EQUAL_INT(ctx, "CADC-ALERT-ANY", state.alerts.any_alert, 1, "Mach 2.4 at 16000 m");
+    TEST_CHECK_EQUAL_INT(ctx, "CADC-WING-MAX", state.wings.at_max, 1, "auto sweep at Mach 2.4");
+    TEST_CHECK_NEAR(ctx, "CADC-WING-SATURATION", state.wings.sweep_deg, 68.0, 0.0, "auto sweep at Mach 2.4");
+
+    sensors_set_constant(&config.sensor_cfg, 1000.0, 0.1);
+    cadc_update(&config, 10.0, &state);
+    TEST_CHECK_EQUAL_INT(ctx, "CADC-ALERT-LOW-SPEED", state.alerts.low_speed, 1, "Mach 0.1 at 1000 m");
+    TEST_CHECK_EQUAL_INT(ctx, "CADC-ALERT-MACH", state.alerts.overspeed_mach, 0, "Mach alert clears at Mach 0.1");
+    TEST_CHECK_EQUAL_INT(ctx, "CADC-ALERT-ANY", state.alerts.any_alert, 1, "Mach 0.1 at 1000 m");
+    TEST_CHECK_EQUAL_INT(ctx, "CADC-WING-MIN", state.wings.at_min, 1, "auto sweep at Mach 0.1");
+    TEST_CHECK_NEAR(ctx, "CADC-WING-SATURATION", state.wings.sweep_deg, 20.0, 0.0, "auto sweep at Mach 0.1");
+    TEST_CHECK_NEAR(ctx, "CADC-WING-RATE", state.wings.sweep_rate_dps, -4.8, 1e-9,
+                    "auto sweep from 68 to 20 degrees over 10 s");
+}
 
 int main(void)
 {
-#ifdef _WIN32
-    SetConsoleOutputCP(CP_UTF8);
-#endif
+    TestContext ctx;
+    test_context_init(&ctx);
 
-    printf("CADC F-14: Integrador CADC completo\n");
-    printf("Pruebas de verificacion\n\n");
+    test_wing_schedule(&ctx);
+    test_constant_conditions(&ctx);
+    test_flight_profiles(&ctx);
+    test_alerts_and_auto_sweep(&ctx);
 
-    // Prueba 1: Alas de geometria variable
-
-    printf("Prueba 1: Alas de geometria variable F-14\n");
-    printf("%-8s %-12s %-10s\n", "Mach", "Sweep [°]", "Zona");
-
-    struct {
-        double mach;
-        double expected;
-        const char *zona;
-    } wing_tests[] = {
-        {0.00, 20.0, "Extendidas"},
-        {0.20, 20.0, "Extendidas"},
-        {0.40, 20.0, "Trans 1 inicio"},
-        {0.60, 27.5, "Trans 1 medio"},
-        {0.80, 35.0, "Trans 2 inicio"},
-        {0.90, 42.5, "Trans 2 medio"},
-        {1.00, 50.0, "Supersonico inicio"},
-        {1.50, 58.9, "Supersonico medio"},
-        {2.00, 63.8, "Supersonico alto"},
-        {2.34, 68.0, "Maximo"},
-    };
-    int n_wing = 10;
-
-    for (int i = 0; i < n_wing; i++) {
-        double sweep = cadc_calc_wing_sweep(wing_tests[i].mach);
-        double err = fabs(sweep - wing_tests[i].expected);
-        printf("M=%5.2f  sweep=%-8.2f  exp=%-6.1f  err=%.2f  [%s]  %s\n", wing_tests[i].mach, sweep, wing_tests[i].expected, err, wing_tests[i].zona, (err < 1.0) ? "CORRECTO" : "INCORRECTO"); 
-    }
-
-    // Prueba 2: Verificacion del fix de CAS
-    printf("\nPrueba 2: Verificar del fix de CAS\n");
-    printf("%-28s %8s %8s %8s %8s\n", "Condición", "Mach", "TAS[kt]", "CAS[kt]", "EAS[kt]");
-
-    CadcConfig cfg;
-    CadcState state;
-
-    struct {
-        double alt_ft;
-        double mach;
-        const char *label;
-    } cas_tests[] = {
-          {0.0, 0.30, "Nivel mar  M=0.30"},
-        {  10000.0, 0.60, "10,000ft   M=0.60"},
-        {  30000.0, 0.85, "30,000ft   M=0.85"},
-        {  39370.0, 1.40, "39,370ft   M=1.40"},
-        {  50000.0, 2.00, "50,000ft   M=2.00"},
-    };
-    int n_cas = 5;
-
-    for (int i = 0; i < n_cas; i++) {
-        cadc_config_init(&cfg);
-        cadc_state_init(&state);
-
-        double h_m = cas_tests[i].alt_ft * 0.3048;
-        sensors_set_constant(&cfg.sensor_cfg, h_m, cas_tests[i].mach);
-
-        cadc_update(&cfg, 0.0, &state);
-
-        printf("%-28s %8.3f %8.1f %8.1f %8.1f  %s\n",
-               cas_tests[i].label,
-               state.airdata.mach,
-               state.airdata.tas_kt,
-               state.airdata.cas_kt,
-               state.airdata.eas_kt,
-               (state.airdata.cas_kt > 1.0) ? "CORRECTO" : "INCORRECTO CAS=0 BUG");
-    }
-
-    printf("\nA nivel del mar: TAS ~ CAS ~ EAS (densidad = p0)\n");
-    printf("En altitud: TAS > CAS > EAS (deben divergir con la altitud)\n");
-
-    // Prueba 3: Simulacion de vuelo completa con peril crucero
-    printf("\nPrueba 3: Vuelo completo con perfil crucero\n");
-
-    cadc_config_init(&cfg);
-    cadc_state_init(&state);
-
-    cfg.sensor_cfg.mode = SENSOR_MODE_PROFILE;
-    flight_profile_load_f14_cruise(&cfg.sensor_cfg.profile);
-    cfg.wing_auto = 1;
-
-    printf("%-8s %-6s %-8s %-8s %-8s %-9s %-7s %-6s\n",
-           "t[s]", "Mach", "Alt[ft]", "TAS[kt]",
-           "CAS[kt]", "VSI[f/m]", "Sw[°]", "Alert");
-
-    double dt_sim = 50.0;
-    for (double t = 0.0; t <= 1400.0; t += dt_sim) {
-        cadc_update(&cfg, t, &state);
-
-        if (!state.airdata.valid) {
-            printf("%8.1f | INVALIDO\n", t);
-            continue;
-        }
-
-        printf("%8.1f  %5.3f  %7.0f  %7.1f  %7.1f  %+8.0f  %5.1f  %s\n",
-               t,
-               state.airdata.mach,
-               state.airdata.altitude_ft,
-               state.airdata.tas_kt,
-               state.airdata.cas_kt,
-               state.airdata.vsi_ftmin,
-               state.wings.sweep_deg,
-               state.alerts.any_alert ? "ALERT" : "OK");
-    }
-
-    // Prueba 4: Perfil de intercepcion
-    printf("\nPrueba 4: Intercepcion, alas y alertas en maxima velocidad\n");
-
-    cadc_config_init(&cfg);
-    cadc_state_init(&state);
-
-    cfg.sensor_cfg.mode = SENSOR_MODE_PROFILE;
-    flight_profile_load_f14_intercept(&cfg.sensor_cfg.profile);
-    cfg.wing_auto = 1;
-
-    printf("Momentos clave de la interpcecion:\n\n");
-
-    double key_times[] = {0, 90, 180, 350, 500, 650, 800, 1000, 1080};
-    int n_keys = 9;
-
-    for (int i = 0; i < n_keys; i++) {
-        cadc_config_init(&cfg);
-        cadc_state_init(&state);
-        cfg.sensor_cfg.mode = SENSOR_MODE_PROFILE;
-        flight_profile_load_f14_intercept(&cfg.sensor_cfg.profile);
-
-        double prev_t = 0.0;
-        for (double t = 0.0; t <= key_times[i]; t += 10.0) {
-            cadc_update(&cfg, t, &state);
-            prev_t = t;
-        }
-        (void)prev_t;
-
-        printf("t=%4.0fs | M%.3f | %5.0fft | TAS%6.1f | CAS%6.1f"
-               " | sw%4.1f° | %s\n",
-               key_times[i],
-               state.airdata.mach,
-               state.airdata.altitude_ft,
-               state.airdata.tas_kt,
-               state.airdata.cas_kt,
-               state.wings.sweep_deg,
-               state.alerts.any_alert ? "ALERTA" : "OK");
-    }
-
-    // Prueba 5: Panel en momentos clave
-    printf("\nPrueba 5: Panel de instrumentos en crucero supersonico\n");
-
-    cadc_config_init(&cfg);
-    cadc_state_init(&state);
-    sensors_set_constant(&cfg.sensor_cfg, 12000.0, 1.4);
-    cfg.wing_auto = 1;
-
-    cadc_update(&cfg, 800.0, &state);
-    cadc_print_panel(&state);
-
-    printf("Prueba 5b: Aproximacion a portaaviones\n");
-
-    cadc_config_init(&cfg);
-    cadc_state_init(&state);
-    sensors_set_constant(&cfg.sensor_cfg, 150.0, 0.28);
-    cfg.wing_auto = 1;
-
-    cadc_update(&cfg, 0.0, &state);
-    cadc_print_panel(&state);
-
-    // Prueba 6: Invariantes del sistem completo
-    printf("\nPrueba 6: Invariantes del sistema CADC\n");
-
-    cadc_config_init(&cfg);
-    cadc_state_init(&state);
-    cfg.sensor_cfg.mode = SENSOR_MODE_PROFILE;
-    flight_profile_load_f14_intercept(&cfg.sensor_cfg.profile);
-
-    int violations_sweep = 0;
-    int violations_cas = 0;
-    int total = 0;
-
-    for (double t = 0.0; t <= 1080.0; t += 5.0) {
-        cadc_update(&cfg, t, &state);
-        if (!state.airdata.valid) continue;
-        total++;
-
-        // Sweep siepre en 20 a 68 grados
-        if (state.wings.sweep_deg < F14_WING_MIN_DEG - 0.01 ||
-            state.wings.sweep_deg > F14_WING_MAX_DEG + 0.01) {
-            violations_sweep++;
-        }
-
-        // CAS nunca negativa
-        if (state.airdata.cas_kt < 0.0) {
-            violations_cas++;
-        }
-    }
-
-    printf("Invariante sweep (20, 68): %d checks, %d violaciones %s\n", total, violations_sweep, violations_sweep == 0 ? "CORRECTO": "INCORRECTO");
-
-    printf("Invariante CAS >= 0: %d checks, %d violaciones  %s\n", total, violations_cas, violations_cas == 0 ? "CORRECTO" : "INCORRECTO");
-
-    printf("\nPruebas completas\n\n");
-
-    return 0;
+    return test_summary(&ctx);
 }
